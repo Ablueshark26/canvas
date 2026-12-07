@@ -1,0 +1,103 @@
+rules_version = '2';
+
+// Security rules for the canvassing app.
+// Deploy with:  firebase deploy --only firestore:rules
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function me() {
+      return /databases/$(database)/documents/users/$(request.auth.uid);
+    }
+
+    function isOrganizer() {
+      return signedIn() && exists(me()) && get(me()).data.role == 'organizer';
+    }
+
+    function groupData(groupId) {
+      return get(/databases/$(database)/documents/groups/$(groupId)).data;
+    }
+
+    function assignedTo(groupId) {
+      return signedIn() && request.auth.uid in groupData(groupId).assigneeIds;
+    }
+
+    // ---- users/{uid} -----------------------------------------------------
+    match /users/{uid} {
+      // You can read your own profile; organizers can read everyone's
+      // (to list and assign canvassers).
+      allow read: if signedIn() && (request.auth.uid == uid || isOrganizer());
+
+      // Create your own profile once, with a valid role.
+      allow create: if signedIn()
+        && request.auth.uid == uid
+        && request.resource.data.role in ['organizer', 'canvasser']
+        && request.resource.data.email == request.auth.token.email;
+
+      // Afterwards you may only change your display name (not your role).
+      allow update: if signedIn()
+        && request.auth.uid == uid
+        && request.resource.data.diff(resource.data).affectedKeys()
+             .hasOnly(['displayName']);
+
+      // Deleting your account removes your profile.
+      allow delete: if signedIn() && request.auth.uid == uid;
+    }
+
+    // ---- groups/{groupId} -------------------------------------------------
+    match /groups/{groupId} {
+      allow read: if isOrganizer()
+        || (signedIn() && request.auth.uid in resource.data.assigneeIds);
+      allow create, update, delete: if isOrganizer();
+
+      // Deleting your account takes you off the groups you were on.
+      // Nothing else about the group may change.
+      allow update: if signedIn()
+        && request.auth.uid in resource.data.assigneeIds
+        && request.resource.data.diff(resource.data).affectedKeys()
+             .hasOnly(['assigneeIds', 'assigneeNames'])
+        && request.resource.data.assigneeIds.toSet()
+             == resource.data.assigneeIds.toSet()
+                  .difference([request.auth.uid].toSet())
+        && request.resource.data.get('assigneeNames', {}).keys().toSet()
+             == resource.data.get('assigneeNames', {}).keys().toSet()
+                  .difference([request.auth.uid].toSet());
+    }
+
+    // ---- routes/{routeId}: data from the first version of the app ----------
+    // Kept readable so organizers can import it as house groups.
+    match /routes/{routeId} {
+      allow read, delete: if isOrganizer();
+    }
+
+    // ---- responses/{groupId}_{houseId} -------------------------------------
+    match /responses/{responseId} {
+      // Canvassers see every result in groups they're assigned to, so people
+      // sharing a group don't knock the same door twice.
+      allow read: if isOrganizer()
+        || (signedIn() && resource.data.canvasserId == request.auth.uid)
+        || assignedTo(resource.data.groupId);
+
+      // Canvassers record results in their own groups, under their own uid.
+      allow create, update: if isOrganizer()
+        || (assignedTo(request.resource.data.groupId)
+            && request.resource.data.canvasserId == request.auth.uid
+            && responseId == request.resource.data.groupId + '_' + request.resource.data.houseId
+            && request.resource.data.outcome in
+                 ['surveyed', 'notHome', 'comeBack', 'declined', 'moved', 'inaccessible']);
+
+      // Deleting your account removes your email from results you
+      // recorded; the results themselves stay with the campaign.
+      allow update: if signedIn()
+        && resource.data.canvasserId == request.auth.uid
+        && request.resource.data.diff(resource.data).affectedKeys()
+             .hasOnly(['canvasserEmail'])
+        && request.resource.data.canvasserEmail == 'Deleted account';
+
+      allow delete: if isOrganizer() || assignedTo(resource.data.groupId);
+    }
+  }
+}
